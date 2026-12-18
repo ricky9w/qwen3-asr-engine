@@ -1,0 +1,6 @@
+build/
+*.log
+*.o
+*.a
+models/
+.DS_Store
