@@ -250,3 +250,7 @@ python3 tests/test_http_api.py --url http://127.0.0.1:8091 --key test-key \
 - [`third_party/httplib.h`](third_party/httplib.h) — `cpp-httplib` v0.18.3 (MIT)
 - [`third_party/json.hpp`](third_party/json.hpp) — `nlohmann/json` v3.11.3 (MIT)
 - Model weights: Qwen3-ASR-1.7B and Qwen3-ForcedAligner-0.6B (loaded at runtime from external GGUF files; not bundled in this repository)
+
+## License
+
+MIT — see [LICENSE](LICENSE).
