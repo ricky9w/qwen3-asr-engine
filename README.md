@@ -30,7 +30,7 @@ On `TU116` (`sm_75` without Tensor Cores):
    - Single packed causal forward pass with contiguous FP16 KV and GPU-side `argmax` returning integer bin IDs (80 ms/bin).
    - `O(n log n)` LIS monotonic repair and sentence segmentation.
 5. **Drop-in HTTP Server** (`src/server.cpp`, `src/main.cpp`, `src/pipeline.cpp`):
-   - Drop-in replacement for `qwen3-asr-server` (`GET /health` non-blocking, `POST /v1/jobs`, `GET /v1/jobs/{id}`, `POST /v1/audio/transcriptions`, `POST /v1/unload`, constant-time Bearer auth, `401`/`404` `ready-check`, formats `verbose_json`/`json`/`text`/`srt`/`vtt`).
+   - Drop-in replacement for `qwen3-asr-server` (`GET /health` non-blocking, `POST /v1/jobs`, `GET /v1/jobs/{id}` with optional long-poll `?wait=<sec>&after=<progress>`, `POST /v1/audio/transcriptions`, `POST /v1/unload`, constant-time Bearer auth, `401`/`404` `ready-check`, formats `verbose_json`/`json`/`text`/`srt`/`vtt`).
    - Atomic load state so `GET /health` responds in `< 2 ms` during active transcription.
    - Default resident mode (`QASR_IDLE_UNLOAD_S=0`, `QASR_PRELOAD=1`) with on-demand `POST /v1/unload` (`?wait=0|1&timeout=60`; returns `409` if busy with `wait=0`) calling `unload()` + `cudaDeviceReset()`.
    - Paired with `deploy/ollama-gpu-proxy.mjs` (`ollama-gpu-proxy.service`) which sits transparently on `0.0.0.0:11434 → 127.0.0.1:11435`: read-only Ollama calls leave ASR loaded; GPU-allocating inference calls trigger `POST /v1/unload` in ~103 ms before forwarding (fail-open).
@@ -67,7 +67,7 @@ Image size: `4.58 GB` disk (`1.7 GB` content). Loaded VRAM: **`5,004 / 5,748 MiB
 | --- | --- | --- |
 | `QASR_API_KEYS` / `QASR_API_KEYS_FILE` | *(required)* | Comma-separated Bearer keys or path to newline-delimited key file |
 | `QASR_HOST` / `QASR_PORT` | `0.0.0.0` / `8080` | Bind address and port inside container |
-| `QASR_VERSION` | `0.1.1` | Version string reported by `GET /health` |
+| `QASR_VERSION` | `0.1.2` | Version string reported by `GET /health` |
 | `QASR_MODELS_DIR` | `/models` | Directory containing the 4 GGUF model files |
 | `QASR_ASR_LLM_GGUF` | `$QASR_MODELS_DIR/Qwen3-ASR-1.7B-Q8_0.gguf` | ASR decoder GGUF |
 | `QASR_ASR_MMPROJ_GGUF` | `$QASR_MODELS_DIR/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf` | ASR audio encoder GGUF |
@@ -88,7 +88,7 @@ Image size: `4.58 GB` disk (`1.7 GB` content). Loaded VRAM: **`5,004 / 5,748 MiB
 
 ```bash
 # Build production Docker image (single container, CUDA 12.6 runtime + ffmpeg)
-docker build -t qwen3-asr-engine:0.1.1 --build-arg QASR_VERSION=0.1.1 .
+docker build -t qwen3-asr-engine:0.1.2 --build-arg QASR_VERSION=0.1.2 .
 
 # Deploy with Docker Compose (single-container deployment)
 docker compose -f deploy/compose.yml up -d

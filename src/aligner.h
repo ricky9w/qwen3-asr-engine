@@ -12,6 +12,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -52,7 +53,8 @@ public:
         const std::vector<std::string>& texts,
         std::vector<std::vector<Word>>& out_words,
         std::vector<bool>& out_aligned,
-        double& out_align_s
+        double& out_align_s,
+        const std::function<void(double)>& on_progress = nullptr
     );
 
     size_t weight_bytes() const { return weight_bytes_ + audio_enc_.weight_bytes(); }

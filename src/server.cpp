@@ -233,6 +233,7 @@ void HttpServer::worker_loop() {
                 job->status = "running";
                 job->progress = 0.01;
             }
+            job->cv.notify_all();
             busy_.store(true);
             last_active_ms_.store(steady_ms());
         }
@@ -241,8 +242,11 @@ void HttpServer::worker_loop() {
             auto tr = runtime_.transcribe_file(
                 job->audio_path, job->opts, cfg_.max_audio_s,
                 [&job](double p) {
-                    std::lock_guard<std::mutex> jlk(job->mu);
-                    job->progress = p;
+                    {
+                        std::lock_guard<std::mutex> jlk(job->mu);
+                        job->progress = p;
+                    }
+                    job->cv.notify_all();
                 });
             std::string rendered = render_transcript(tr, job->format);
             bool is_json = (job->format == "json" || job->format == "verbose_json");
@@ -455,9 +459,25 @@ bool HttpServer::listen_and_serve() {
             set_error(res, 404, "no such job; finished jobs are kept for a limited time");
             return;
         }
+        double wait_s = 0.0;
+        if (req.has_param("wait")) {
+            wait_s = std::clamp(std::atof(req.get_param_value("wait").c_str()), 0.0, 30.0);
+        }
+        bool has_after = req.has_param("after");
+        double after_p = has_after ? std::atof(req.get_param_value("after").c_str()) : 0.0;
+
         json body;
         {
-            std::lock_guard<std::mutex> lk(job->mu);
+            std::unique_lock<std::mutex> lk(job->mu);
+            if (wait_s > 0.0 && !job->finished && !stopping_.load()) {
+                double base_p = has_after ? after_p : job->progress;
+                int base_bucket = int(std::floor(std::trunc(base_p * 100.0) / 10.0));
+                auto dur = std::chrono::milliseconds(static_cast<int64_t>(wait_s * 1000.0));
+                job->cv.wait_for(lk, dur, [&] {
+                    return job->finished || stopping_.load() ||
+                           int(std::floor(std::trunc(job->progress * 100.0) / 10.0)) > base_bucket;
+                });
+            }
             body = describe_job(*job);
         }
         res.status = 200;

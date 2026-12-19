@@ -274,11 +274,22 @@ void AsrEngine::run_chunks_batched(
     const float* samples, const std::vector<Chunk>& chunks,
     const std::vector<int32_t>& prefix_ids, const std::vector<int>& prefix_pages,
     const std::vector<int32_t>& suffix_ids, const std::string& forced_lang,
-    std::vector<ChunkResult>& out_results, TranscribeStats& stats
+    std::vector<ChunkResult>& out_results, TranscribeStats& stats,
+    const std::function<void(double)>& on_progress
 ) {
     const int N = int(chunks.size());
     out_results.assign(N, {});
     if (N == 0) return;
+    int completed_chunks = 0;
+    double last_prog = -1.0;
+    auto report_prog = [&](double p) {
+        if (!on_progress) return;
+        p = std::clamp(p, 0.0, 0.99);
+        if (p > last_prog + 0.005) {
+            last_prog = p;
+            on_progress(p);
+        }
+    };
 
     const int prefix_len = int(prefix_ids.size());
     const int prefix_rem = prefix_len % PAGE_SIZE;
@@ -332,6 +343,7 @@ void AsrEngine::run_chunks_batched(
         r.n_output_tokens = s.gen_count;
         r.text = parse_asr_output(tokenizer_->decode(s.gen_ids, false), r.language, forced_lang);
         stats.total_output_tok += s.gen_count;
+        ++completed_chunks;
         for (size_t i = full_prefix_pages; i < s.pages.size(); ++i) free_page(s.pages[i]);
     };
 
@@ -448,6 +460,7 @@ void AsrEngine::run_chunks_batched(
                 }
             }
             next_chunk += wave_n;
+            report_prog(0.55 * double(next_chunk) / double(N));
         }
     };
 
@@ -521,15 +534,27 @@ void AsrEngine::run_chunks_batched(
                 }
             }
         }
+        if (freed_any || (stats.decode_steps % 16) == 0) {
+            double frac_prefill = 0.55 * double(next_chunk) / double(N);
+            double frac_done = double(completed_chunks) / double(N);
+            double frac_active = 0.0;
+            for (const auto& s : active) {
+                frac_active += std::min(0.95, double(s.gen_count) / std::max(1.0, double(s.limit) * 0.55));
+            }
+            frac_active /= double(N);
+            report_prog(std::max(frac_prefill, frac_done + 0.45 * frac_active));
+        }
         if (freed_any && next_chunk < N && (max_batch_ - int(active.size()) >= 8 || active.empty())) {
             fill_wave();
         }
     }
+    if (on_progress) on_progress(1.0);
 }
 
 std::string AsrEngine::transcribe(
     const float* samples, int64_t n_samples, const std::string& context,
-    const std::string& forced_lang, std::vector<ChunkResult>& out_chunks, TranscribeStats& out_stats
+    const std::string& forced_lang, std::vector<ChunkResult>& out_chunks, TranscribeStats& out_stats,
+    const std::function<void(double)>& on_progress
 ) {
     out_stats = {};
     out_stats.audio_s = double(n_samples) / double(AUDIO_RATE);
@@ -550,7 +575,7 @@ std::string AsrEngine::transcribe(
     prefill_prefix(prefix_ids, prefix_pages);
     out_stats.prefill_s += now_s() - tp;
 
-    run_chunks_batched(samples, chunks, prefix_ids, prefix_pages, suffix_ids, forced_lang, out_chunks, out_stats);
+    run_chunks_batched(samples, chunks, prefix_ids, prefix_pages, suffix_ids, forced_lang, out_chunks, out_stats, on_progress);
 
     for (int round = 0; round < 2; ++round) {
         std::vector<Chunk> retry_chunks;

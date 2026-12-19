@@ -291,8 +291,12 @@ Transcript EngineRuntime::transcribe_samples(
     std::vector<ChunkResult> chunks;
     TranscribeStats st;
     if (on_progress) on_progress(0.05);
-    asr_.transcribe(samples, n_samples, opts.context, opts.language, chunks, st);
-    if (on_progress) on_progress(opts.words ? 0.60 : 1.0);
+    const double asr_hi = opts.words ? 0.58 : 0.98;
+    asr_.transcribe(samples, n_samples, opts.context, opts.language, chunks, st,
+                    on_progress ? std::function<void(double)>([&](double p) {
+                        on_progress(0.05 + (asr_hi - 0.05) * p);
+                    }) : nullptr);
+    if (on_progress) on_progress(opts.words ? 0.60 : 0.98);
 
     std::vector<std::vector<Word>> words_per_chunk;
     std::vector<bool> aligned_per_chunk;
@@ -306,8 +310,11 @@ Transcript EngineRuntime::transcribe_samples(
             raw_chunks.push_back({c.start, c.end, c.lead});
             texts.push_back(c.text);
         }
-        aligner_.align_batch(samples, raw_chunks, texts, words_per_chunk, aligned_per_chunk, align_s);
-        if (on_progress) on_progress(1.0);
+        aligner_.align_batch(samples, raw_chunks, texts, words_per_chunk, aligned_per_chunk, align_s,
+                             on_progress ? std::function<void(double)>([&](double p) {
+                                 on_progress(0.60 + 0.38 * p);
+                             }) : nullptr);
+        if (on_progress) on_progress(0.99);
     }
 
     Transcript tr = assemble_transcript(

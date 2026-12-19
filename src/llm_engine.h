@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -76,7 +77,8 @@ public:
         const std::string& context,
         const std::string& forced_lang,
         std::vector<ChunkResult>& out_chunks,
-        TranscribeStats& out_stats
+        TranscribeStats& out_stats,
+        const std::function<void(double)>& on_progress = nullptr
     );
 
     const Tokenizer& tokenizer() const { return *tokenizer_; }
@@ -168,7 +170,8 @@ private:
         const std::vector<int32_t>& suffix_ids,
         const std::string& forced_lang,
         std::vector<ChunkResult>& out_results,
-        TranscribeStats& stats
+        TranscribeStats& stats,
+        const std::function<void(double)>& on_progress = nullptr
     );
 };
 

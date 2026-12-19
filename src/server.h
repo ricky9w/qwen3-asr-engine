@@ -17,7 +17,7 @@ namespace qasr {
 struct ServerConfig {
     std::string host = "0.0.0.0";
     int port = 8080;
-    std::string version = "0.1.1";
+    std::string version = "0.1.2";
     std::vector<std::string> api_keys;
     size_t max_queue = 10;
     double job_ttl_s = 3600.0;

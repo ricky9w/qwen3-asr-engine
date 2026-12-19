@@ -124,7 +124,8 @@ void AlignerEngine::align_batch(
     const std::vector<std::string>& texts,
     std::vector<std::vector<Word>>& out_words,
     std::vector<bool>& out_aligned,
-    double& out_align_s
+    double& out_align_s,
+    const std::function<void(double)>& on_progress
 ) {
     const int N = int(chunks.size());
     out_words.assign(N, {});
@@ -331,6 +332,9 @@ void AlignerEngine::align_batch(
                 double e = std::min(std::max(fixed[2 * u + 1] * STEP_S, s), limit);
                 wvec.push_back({it.units[u].text, s, e, it.units[u].start, it.units[u].end});
             }
+        }
+        if (on_progress && !items.empty()) {
+            on_progress(double(pos_i) / double(items.size()));
         }
     }
     out_align_s = now_s() - t0;
