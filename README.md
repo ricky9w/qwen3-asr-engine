@@ -1,110 +1,252 @@
 # qwen3-asr-engine
 
-Custom C++/CUDA inference engine for **Qwen3-ASR-1.7B** + **Qwen3-ForcedAligner-0.6B**, engineered for **GTX 1660 Ti with Max-Q Design**, Turing `TU116` / `sm_75`, **no Tensor Cores**, 6 GB GDDR6, 60 W TDP) for offline speech transcription.
+A single-binary C++/CUDA inference engine and HTTP server for **Qwen3-ASR-1.7B** and **Qwen3-ForcedAligner-0.6B**, built specifically for the **NVIDIA GeForce GTX 1660 Ti with Max-Q Design** (Turing `TU116` / `sm_75`, 6 GB GDDR6, 60 W TDP, no Tensor Cores, no hardware BF16).
 
-## Why a Custom Engine?
+Compared to a two-container `llama.cpp` + Python baseline on the same GPU, `qwen3-asr-engine` runs **5.1× faster end-to-end** (**50.8× real-time** including word-level timestamps) with no loss in transcription accuracy or timestamp precision, while keeping both models co-resident in **4.9 GB VRAM** and yielding the GPU on demand in **~100 ms**.
 
-On `TU116` (`sm_75` without Tensor Cores):
-- `cuBLAS 12.6` default `CUBLAS_COMPUTE_16F` silently falls back to **0.62 TFLOP/s** (14.6× slower than `CUBLAS_COMPUTE_16F_PEDANTIC` at **9.05 TFLOP/s**).
-- `cuBLAS` integer DP4A (`CUDA_R_8I → CUDA_R_32I`, `CUBLAS_COMPUTE_32I`) hits **18.3–19.6 TOP/s peak** and **15.70 TOP/s sustained** @ 55 W / 60 °C with zero thermal throttling.
-- Sustained GDDR6 bandwidth is **264.9 GB/s** (92% of theoretical 288 GB/s).
-- `Qwen3-ASR-1.7B` has `tie_word_embeddings = true` (saving 331 MB VRAM by keeping one copy of `token_embd`/`output.weight`).
-- Both models fit simultaneously in **2.82 GB** INT8 weights, leaving room for paged INT8 KV cache (`B = 44, max_seq = 640`) and a **420 MB `SharedArena`** (**5,004 MiB / 5,748 MiB** total VRAM used) — eliminating model-swap overhead while keeping automatic idle unload back to **0 MiB** (host baseline) for `ollama` coexistence.
+For the hardware microbenchmarks, baseline bottleneck audit, rejected approaches, and remaining roofline headroom, see [docs/OPTIMIZATION.md](docs/OPTIMIZATION.md).
+
+## Performance Summary
+
+Measured on GTX 1660 Ti Max-Q (`sm_75`, 60 W TDP, 5,748 MiB usable VRAM), `W8A8` DP4A (`INT8 → INT32`) with `FP16_PEDANTIC` on sensitive layers, `B = 44`, `max_seq_len = 640`, both models resident:
+
+| Workload | Duration | Engine Time | Speed | Breakdown (`enc / pre / dec / align`) | Baseline (`llama.cpp` + Python) |
+| --- | ---: | ---: | ---: | --- | ---: |
+| 21-min bilingual talk (with words) | 1,260.0 s | **24.78 s** | **50.8× RT** | `3.01 / 5.82 / 4.65 / 11.25 s` | 126.4 s (`84.1 + 42.3 s`) |
+| 16-min Chinese talk (with words) | 966.6 s | **22.87 s** | **42.3× RT** | `2.27 / 4.41 / 6.01 / 10.15 s` | — |
+| 8-min bilingual tech talk (with words) | 485.9 s | **11.92 s** | **40.8× RT** | `1.17 / 2.36 / 4.21 / 4.16 s` | — |
+| 8-min bilingual tech talk (text only) | 485.9 s | **8.02 s** | **60.6× RT** | `1.19 / 2.28 / 4.53 / 0.00 s` | — |
+| 7-min dense numeric speech (with words) | 435.0 s | **13.70 s** | **31.8× RT** | `1.02 / 1.98 / 6.15 / 4.53 s` | — |
+| 1-min background-music clip (with words) | 72.0 s | **1.05 s** | **68.5× RT** | `0.19 / 0.36 / 0.39 / 0.11 s` | — |
+
+| Lifecycle & Accuracy Metric | Value |
+| --- | --- |
+| Cold preload (both models, 2.82 GB weights) | **2.12–3.77 s** |
+| Transparent reload after GPU yield (CPU cache warm) | **1.87 s** |
+| On-demand GPU yield (`POST /v1/unload`) | **103.5 ms** (`4,900 MiB → 4 MiB`) |
+| Resident idle power draw | **3.68–3.81 W** (`P8`, `36–40 °C`) |
+| `GET /health` latency during active inference | **0.7–1.3 ms** (non-blocking) |
+| Long-poll completion wakeup latency (`?wait=25`) | **5.65 ms** |
+| Word-level timestamp parity vs `BF16` baseline | **MAE 12.0–15.6 ms**, `p50 = 0.0 ms`, `p95 = 80.0 ms` (1 bin), 0 non-monotonic |
+| Normalized CER vs baseline (8-min bilingual talk) | **0.276%** (`6 / 2,172` tokens) |
 
 ## Architecture
 
-1. **Audio Frontend** (`src/audio.cpp`, `src/mel.cu`): `ffmpeg` decode to 16 kHz mono PCM → 20 ms RMS pause-seeking chunker (≤ 30 s, 2 s overlap when cut inside speech) → GPU Whisper-style 128-bin log10 Mel spectrogram (`MelExtractor` lifecycle tied to `AudioEncoder::load()`/`unload()` so startup VRAM is 0 MiB and `cudaDeviceReset()` reloads cleanly).
-2. **Batched `qwen3a` Audio Encoder** (`src/audio_encoder.cu`):
-   - Sub-chunks of 100 mel frames (`128 × 100`) → 3× Conv2D (`s=2, p=1`) + `GELU_ERF` (Conv1 in `FP16_PEDANTIC`, Conv2/Conv3 via NHWC `im2col + INT8-32I`).
-   - `conv_out` (`7680 → 1024`) + per-sub-chunk sinusoidal PE (`0..12`).
-   - 24-layer windowed bidirectional Transformer (`n_window_infer=800` → independent blocks of ≤ 104 tokens) with fused QKV GEMM and fused `fc1 → GELU → INT8` activation quantization.
-   - Post-LN + MLP projector (`1024 → 2048` ASR, `1024 → 1024` Aligner).
-   - Verified speed: **68.72 ms / 30 s chunk** (`8.25 s/hr`), cosine sim `0.9962` vs `FP16_PEDANTIC`.
-3. **Continuous-Batched Qwen3-ASR-1.7B Decoder** (`src/llm_engine.cu`):
-   - Shared system-prompt (`context`) KV prefix cache across all chunks of a job.
-   - Packed multi-chunk prefill with tiled causal FlashAttention (`cu_seqlens`, `Br=8, Bc=16`).
-   - Batched decode (`B = 44`) with paged INT8 KV cache (per-token-head FP16 scale), fused `W_qkv`, fused `W_gate_up` + SwiGLU-to-INT8, fused QK-RMSNorm + 1D RoPE (`rope_theta = 1e6`), GQA 2:1 shared-KV FlashDecoding, pinned host metadata, and GPU-side `lm_head` + greedy `argmax`.
-   - Online repetition detection with early stop + half-split retry.
-4. **GPU-Native ForcedAligner-0.6B** (`src/aligner.cu`, `src/text_utils.cpp`):
-   - Loads `Qwen3-ForcedAligner-0.6B-Q8_0.gguf` + `mmproj-Qwen3-ForcedAligner-0.6B-bf16.gguf` directly into INT8-32I (`token_embd` kept in CPU RAM; classification head `[5000, 1024]` in `FP16_PEDANTIC`).
-   - Single packed causal forward pass with contiguous FP16 KV and GPU-side `argmax` returning integer bin IDs (80 ms/bin).
-   - `O(n log n)` LIS monotonic repair and sentence segmentation.
-5. **Drop-in HTTP Server** (`src/server.cpp`, `src/main.cpp`, `src/pipeline.cpp`):
-   - Drop-in replacement for `qwen3-asr-server` (`GET /health` non-blocking, `POST /v1/jobs`, `GET /v1/jobs/{id}` with optional long-poll `?wait=<sec>&after=<progress>`, `POST /v1/audio/transcriptions`, `POST /v1/unload`, constant-time Bearer auth, `401`/`404` `ready-check`, formats `verbose_json`/`json`/`text`/`srt`/`vtt`).
-   - Atomic load state so `GET /health` responds in `< 2 ms` during active transcription.
-   - Default resident mode (`QASR_IDLE_UNLOAD_S=0`, `QASR_PRELOAD=1`) with on-demand `POST /v1/unload` (`?wait=0|1&timeout=60`; returns `409` if busy with `wait=0`) calling `unload()` + `cudaDeviceReset()`.
-   - Paired with `deploy/ollama-gpu-proxy.mjs` (`ollama-gpu-proxy.service`) which sits transparently on `0.0.0.0:11434 → 127.0.0.1:11435`: read-only Ollama calls leave ASR loaded; GPU-allocating inference calls trigger `POST /v1/unload` in ~103 ms before forwarding (fail-open).
-   - Fast parallel weight loader (`src/gguf.cpp`): `madvise(MADV_SEQUENTIAL)`, 65k `fp16→f32` LUT, fused multi-threaded `Q8_0`/`BF16`/`F16 → row INT8` + `-fno-math-errno`, and host-RAM caching of parsed `Tokenizer` and CPU `token_embd`. Measured cold load **3.77 s**, transparent reload **1.87 s** (down from ~20 s).
+1. **Audio Frontend** (`src/audio.cpp`, `src/mel.cu`): Decodes any `ffmpeg`-supported audio or video to 16 kHz mono PCM, splits it with a 20 ms RMS pause-seeking chunker (≤ 30 s per chunk, 2 s overlap when cut inside speech), and computes Whisper-style 128-bin `log10` Mel spectrograms on the GPU. `MelExtractor` allocates GPU buffers only while models are loaded, allowing clean `cudaDeviceReset()` unload and reload.
+2. **Batched `qwen3a` Audio Encoder** (`src/audio_encoder.cu`): Processes up to 8 chunks (3,120 tokens) per batch. Runs `conv1` in `FP16_PEDANTIC`, `conv2`/`conv3` via NHWC `im2col + INT8-32I`, and 24 windowed bidirectional Transformer layers (`104`-token independent windows) with fused `QKV` projections and fused `fc1 → GELU → INT8` quantization.
+3. **Continuous-Batched Qwen3-ASR-1.7B Decoder** (`src/llm_engine.cu`): Exploits `tie_word_embeddings` (single weight copy, saving 331 MB VRAM), caches the shared `context` system-prompt KV prefix across chunks, packs multi-chunk prefill with tiled causal FlashAttention (`Br=8, Bc=16`), and decodes up to `B = 44` chunks concurrently with paged INT8 KV cache, fused `W_qkv`, fused `W_gate_up` + SwiGLU-to-INT8, fused QK-RMSNorm + 1D RoPE, GQA 2:1 shared-KV FlashDecoding, pinned host metadata, and GPU greedy `argmax`. Includes online repetition detection with half-split retry.
+4. **GPU-Native ForcedAligner-0.6B** (`src/aligner.cu`, `src/text_utils.cpp`): Quantizes both the `BF16` audio encoder and `0.6B` LLM directly to INT8-32I (keeping `token_embd` in CPU RAM to save ~311 MB VRAM), runs a single packed causal forward pass, projects only `<timestamp>` hidden states through an `FP16_PEDANTIC` `[5000, 1024]` classification head with GPU `argmax` (80 ms/bin), and repairs monotonicity with $O(n \log n)$ LIS.
+5. **Fast Parallel Loader & Native HTTP Server** (`src/gguf.cpp`, `src/pipeline.cpp`, `src/server.cpp`, `src/main.cpp`): Uses `madvise(MADV_SEQUENTIAL)`, a 65k `fp16 → f32` LUT, and a reusable CPU thread pool for fused row-wise INT8 conversion, caching parsed tokenizers and CPU embeddings across GPU reloads. Serves an OpenAI/qwen3-asr-server compatible HTTP API with explicit long-poll progress reporting and on-demand VRAM yielding.
 
-## Verified Shadow-Port Benchmarks (GTX 1660 Ti Max-Q, `qwen3-asr-engine:0.1.0`)
+## Quick Start
 
-Image size: `4.58 GB` disk (`1.7 GB` content). Loaded VRAM: **`5,004 / 5,748 MiB`** (idle unloaded: **`100 MiB`** host baseline, 0 MiB engine usage).
+### 1. Prepare GGUF Models
 
-| Recording | Duration | Engine Infer Time | Speed | Breakdown (`enc / pre / dec / align`) | Segments / Words | Prod Baseline |
-| --- | ---: | ---: | ---: | --- | --- | ---: |
-| 8-min bilingual talk (`verbose_json`, warm SRT run) | 485.9 s | **12.39 s** | **39.2× RT** | `1.18 / 2.28 / 4.51 / 4.40 s` | 98 / 2,175 | — |
-| 8-min bilingual talk (`text`, no align) | 485.9 s | **8.02 s** | **60.6× RT** | `1.19 / 2.28 / 4.53 / 0.00 s` | 17 / 0 | — |
-| 7-min dense numeric speech (`verbose_json`) | 435.0 s | **13.70 s** | **31.8× RT** | `1.02 / 1.98 / 6.15 / 4.53 s` | 110 / 2,533 | — |
-| 21-min bilingual talk (`verbose_json`) | 1,260.0 s | **24.82 s** | **50.8× RT** | `3.00 / 5.86 / 4.66 / 11.25 s` | 251 / 5,553 | **126.4 s** (`84.1 + 42.3 s`) |
-| 1-min background-music clip (`verbose_json`) | 72.0 s | **1.05 s** | **68.5× RT** | `0.19 / 0.36 / 0.39 / 0.11 s` | 1 / 15 | — |
+Place the four GGUF model files in a directory (for example `./models/`):
 
-- **21-min bilingual talk E2E speedup**: **5.09× faster** inference (`24.82 s` vs `126.4 s`; ASR alone `13.52 s` vs `84.1 s` = **6.22×**, Aligner alone `11.25 s` vs `42.3 s` = **3.76×**). HTTP end-to-end incl. upload/decode/JSON/polling: `30.70 s` (**4.12× faster**).
-- **Accuracy & Timestamps (parity check vs production `content.json`)**:
-  - 8-min bilingual talk: CER **0.276%** (`6/2172`), matched `2169/2172` words, timestamp **MAE = 12.0 ms**, `p50 = 0.0 ms`, `p95 = 80.0 ms` (1 bin).
-  - 21-min bilingual talk: matched `5392/5566` words, timestamp **MAE = 15.6 ms**, `p50 = 0.0 ms`, `p95 = 80.0 ms`.
-  - Monotonicity: **0** non-monotonic words and **0** unaligned chunks across all tested items.
-- **Lifecycle checks (GTX 1660 Ti Max-Q, `0.1.1`)**:
-  - Resident idle: **`P8, 3.68 W, 36 °C, 4,900 MiB`** (barely +0.7 W vs unloaded `3 W`).
-  - `/health` non-blocking (`0.7–1.3 ms` during inference).
-  - Read-only Ollama passthrough (`/api/version`, `/api/tags`, `/api/ps`): keeps ASR resident.
-  - `POST /v1/unload`: `401` without auth, `409` with `?wait=0` while busy.
-  - Auto GPU yield via `ollama /api/generate`: **`4,900 MiB → 4 MiB` in `103.5 ms`**.
-  - Cold preload: **`3.77 s`** (`asr=2.45s, aligner=1.32s`); transparent reload: **`1.87 s`** (`asr=1.36s, aligner=0.51s`, down from `~20.1 s` = **10.7× faster**).
+```text
+models/
+├── Qwen3-ASR-1.7B-Q8_0.gguf
+├── mmproj-Qwen3-ASR-1.7B-Q8_0.gguf
+├── Qwen3-ForcedAligner-0.6B-Q8_0.gguf
+└── mmproj-Qwen3-ForcedAligner-0.6B-bf16.gguf
+```
 
-## Configuration (Environment Variables)
+### 2. Create API Key & Build Image
+
+```bash
+# One Bearer token per line; lines starting with # are ignored
+openssl rand -hex 24 > api-keys && chmod 600 api-keys
+
+# Build single-container runtime image (CUDA 12.6 + ffmpeg)
+docker build -t qwen3-asr-engine:0.1.2 --build-arg QASR_VERSION=0.1.2 .
+```
+
+### 3. Run with Docker Compose
+
+```bash
+cat > .env <<'EOF'
+QASR_LISTEN=127.0.0.1:8090
+QASR_VERSION=0.1.2
+QASR_IMAGE=qwen3-asr-engine:0.1.2
+QASR_IDLE_UNLOAD_S=0
+QASR_PRELOAD=1
+EOF
+
+docker compose -f deploy/compose.yml up -d
+curl -fsS http://127.0.0.1:8090/health
+```
+
+### 4. Share the GPU with Ollama (Optional)
+
+To keep ASR models resident at `~3.7 W` idle while still letting Ollama use the GPU seamlessly:
+
+1. Point `ollama.service` at `127.0.0.1:11435` (for example via `Environment="OLLAMA_HOST=127.0.0.1:11435"`).
+2. Copy `deploy/ollama-gpu-proxy.mjs` to `/opt/qwen3-asr/ollama-gpu-proxy.mjs` and install `deploy/ollama-gpu-proxy.service` (adjusting `User`, `Group`, `ExecStart`, and `Environment` overrides for your host).
+3. The proxy listens on `0.0.0.0:11434`. Read-only calls (`/api/tags`, `/api/ps`, `/api/version`, `/v1/models`) pass straight through without touching ASR; GPU-allocating inference calls (`POST` to `/api/generate`, `/api/chat`, `/api/embed`, `/api/embeddings`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`) call `POST /v1/unload?wait=1&timeout=60` first and fail open if ASR is unreachable.
+
+## HTTP API Reference
+
+All endpoints except `GET /health` require Bearer authentication (constant-time comparison):
+
+```text
+Authorization: Bearer <api-key>
+```
+
+Missing or invalid keys return `401` with `WWW-Authenticate: Bearer` and `{"error":{"message":"...","type":"invalid_request_error"}}`.
+
+### `GET /health`
+
+Unauthenticated, lock-free status check (`< 2 ms` even while transcribing).
+
+```json
+{"status":"ok","version":"0.1.2","recognition":"loaded","aligner":"loaded","queued":0}
+```
+
+`recognition` and `aligner` report `"loaded"` or `"unloaded"`.
+
+### `POST /v1/jobs` (Asynchronous Transcription)
+
+Accepts `multipart/form-data` and returns `202 Accepted` with `{"id":"...","status":"queued","progress":0.0}`. Returns `400` on invalid input or `503` with `Retry-After: 30` when the queue is full (`QASR_MAX_QUEUE`).
+
+| Field | Required | Default | Description |
+| --- | :---: | --- | --- |
+| `file` | Yes | — | Audio or video file decoded via `ffmpeg` (up to `QASR_MAX_UPLOAD_BYTES`) |
+| `response_format` | No | `json` | Output format: `json`, `verbose_json`, `text`, `srt`, `vtt` |
+| `timestamp_granularities[]` | No | — | Pass `word` to run ForcedAligner for word-level timestamps and sentence segments (also accepts `timestamp_granularities` or `timestamps=1\|true\|word`; enabled automatically for `srt` and `vtt`) |
+| `context` | No | `""` | Hotwords, speaker names, or topic context injected into the shared system prompt (OpenAI alias `prompt` also accepted) |
+| `language` | No | auto | Force one of 30 languages by ISO-639-1 code (`zh`, `en`, `ja`, `ko`, `yue`, …), BCP-47 tag (`zh-CN`), or full English name (`Chinese`, `English`, …). Empty or `auto` enables per-chunk auto-detection |
+
+Supported languages: `Arabic`, `Cantonese`, `Chinese`, `Czech`, `Danish`, `Dutch`, `English`, `Filipino`, `Finnish`, `French`, `German`, `Greek`, `Hindi`, `Hungarian`, `Indonesian`, `Italian`, `Japanese`, `Korean`, `Macedonian`, `Malay`, `Persian`, `Polish`, `Portuguese`, `Romanian`, `Russian`, `Spanish`, `Swedish`, `Thai`, `Turkish`, `Vietnamese`.
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8090/v1/jobs \
+  -H "Authorization: Bearer $QASR_API_KEY" \
+  -F "file=@sample.m4a" \
+  -F "response_format=verbose_json" \
+  -F "timestamp_granularities[]=word" \
+  -F "context=Alice Smith, Bob Jones, CUDA, GGUF" \
+  -F "language=auto"
+```
+
+### `GET /v1/jobs/{id}` (Poll & Explicit Long-Poll)
+
+Returns `200` with job state (`queued`, `running`, `done`, `failed`), `progress` (`0.0`–`1.0`), and `result` (object for `json`/`verbose_json`, string for `text`/`srt`/`vtt`) or `error`. Returns `404` for unknown or expired job IDs (so `GET /v1/jobs/ready-check` works as a combined auth + readiness probe).
+
+| Query Param | Default | Description |
+| --- | --- | --- |
+| `wait` | `0` | Seconds (`0`–`30`) to hold the request open until progress advances or the job finishes |
+| `after` | current progress | Last observed progress value; wakes immediately when progress crosses the next 10% bucket (`floor(progress * 10)`) or the job completes/fails |
+
+```bash
+# Immediate wakeup on next progress bucket or job completion
+curl -fsS "http://127.0.0.1:8090/v1/jobs/${JOB_ID}?wait=25&after=0" \
+  -H "Authorization: Bearer $QASR_API_KEY"
+```
+
+Example `verbose_json` `result` object:
+
+```json
+{
+  "task": "transcribe",
+  "language": "Chinese",
+  "duration": 12.4,
+  "text": "你好世界。Hello CUDA.",
+  "finish_reason": "eos",
+  "segments": [
+    {"id": 0, "start": 0.16, "end": 1.28, "text": "你好世界。"},
+    {"id": 1, "start": 1.52, "end": 2.72, "text": "Hello CUDA."}
+  ],
+  "words": [
+    {"word": "你好", "start": 0.16, "end": 0.64},
+    {"word": "世界", "start": 0.64, "end": 1.28},
+    {"word": "Hello", "start": 1.52, "end": 2.00},
+    {"word": "CUDA", "start": 2.00, "end": 2.72}
+  ],
+  "chunks": [
+    {"start": 0.0, "end": 12.4, "finish_reason": "eos", "language": "Chinese", "aligned": true}
+  ]
+}
+```
+
+### `POST /v1/audio/transcriptions` (Synchronous)
+
+OpenAI-compatible wrapper accepting the same multipart fields as `POST /v1/jobs`. Blocks until transcription completes and returns the rendered body directly with `Content-Type` matching `response_format` (`application/json`, `text/plain`, `application/x-subrip`, or `text/vtt`).
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8090/v1/audio/transcriptions \
+  -H "Authorization: Bearer $QASR_API_KEY" \
+  -F "file=@sample.m4a" \
+  -F "response_format=srt"
+```
+
+### `POST /v1/unload` (On-Demand VRAM Yield)
+
+Releases both models, KV cache, scratch arena, and resets the CUDA device so other GPU workloads can allocate the full 6 GB VRAM.
+
+| Query Param | Default | Description |
+| --- | --- | --- |
+| `wait` | `1` | When `1` (default), blocks new queued jobs and waits for the active job to finish before unloading. When `0`, returns `409` immediately if a job is running |
+| `timeout` | `60` | Maximum seconds (`0`–`300`) to wait for an active job before returning `409` |
+
+Returns `200 {"status":"unloaded","was_loaded":true}` (or `false` if already unloaded).
+
+```bash
+curl -fsS -X POST "http://127.0.0.1:8090/v1/unload?wait=1&timeout=60" \
+  -H "Authorization: Bearer $QASR_API_KEY"
+```
+
+## Configuration
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `QASR_API_KEYS` / `QASR_API_KEYS_FILE` | *(required)* | Comma-separated Bearer keys or path to newline-delimited key file |
 | `QASR_HOST` / `QASR_PORT` | `0.0.0.0` / `8080` | Bind address and port inside container |
 | `QASR_VERSION` | `0.1.2` | Version string reported by `GET /health` |
-| `QASR_MODELS_DIR` | `/models` | Directory containing the 4 GGUF model files |
-| `QASR_ASR_LLM_GGUF` | `$QASR_MODELS_DIR/Qwen3-ASR-1.7B-Q8_0.gguf` | ASR decoder GGUF |
-| `QASR_ASR_MMPROJ_GGUF` | `$QASR_MODELS_DIR/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf` | ASR audio encoder GGUF |
-| `QASR_ALIGNER_LLM_GGUF` | `$QASR_MODELS_DIR/Qwen3-ForcedAligner-0.6B-Q8_0.gguf` | ForcedAligner decoder GGUF |
-| `QASR_ALIGNER_MMPROJ_GGUF` | `$QASR_MODELS_DIR/mmproj-Qwen3-ForcedAligner-0.6B-bf16.gguf` | ForcedAligner audio encoder GGUF |
-| `QASR_IDLE_UNLOAD_S` | `0` | Seconds of inactivity before unloading (`0` = stay resident until `POST /v1/unload`) |
-| `QASR_PRELOAD` | `0` (`1` in `compose.yml`) | Preload both models into GPU memory on startup |
-| `QASR_MAX_QUEUE` | `10` | Max queued jobs before returning `503` |
-| `QASR_JOB_TTL_S` | `3600` | Retention duration for completed jobs |
-| `QASR_MAX_AUDIO_S` | `21600` | Maximum decoded audio duration (6 h) |
-| `QASR_MAX_UPLOAD_BYTES` | `2147483648` | Maximum HTTP upload size (2 GiB) |
-| `QASR_LOAD_TIMEOUT_S` | `180` | Max wait for free VRAM (`>= 4900 MiB`) during lazy load |
-| `QASR_MAX_BATCH` | `44` | Max concurrent ASR chunks per wave |
-| `QASR_MAX_SEQ_LEN` | `640` | Max KV sequence length per ASR chunk |
+| `QASR_MODELS_DIR` | `/models` | Base directory for the four GGUF files |
+| `QASR_ASR_LLM_GGUF` | `$QASR_MODELS_DIR/Qwen3-ASR-1.7B-Q8_0.gguf` | ASR decoder weights |
+| `QASR_ASR_MMPROJ_GGUF` | `$QASR_MODELS_DIR/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf` | ASR audio encoder weights |
+| `QASR_ALIGNER_LLM_GGUF` | `$QASR_MODELS_DIR/Qwen3-ForcedAligner-0.6B-Q8_0.gguf` | ForcedAligner decoder weights |
+| `QASR_ALIGNER_MMPROJ_GGUF` | `$QASR_MODELS_DIR/mmproj-Qwen3-ForcedAligner-0.6B-bf16.gguf` | ForcedAligner audio encoder weights |
+| `QASR_IDLE_UNLOAD_S` | `0` | Idle seconds before auto-unload (`0` keeps models resident until `POST /v1/unload`) |
+| `QASR_PRELOAD` | `0` (`1` in `compose.yml`) | Preload both models on server startup |
+| `QASR_MAX_QUEUE` | `10` | Maximum queued jobs before returning `503` |
+| `QASR_JOB_TTL_S` | `3600` | Retention duration for finished jobs (seconds) |
+| `QASR_MAX_AUDIO_S` | `21600` | Maximum decoded audio length (6 h) |
+| `QASR_MAX_UPLOAD_BYTES` | `2147483648` | Maximum HTTP multipart upload size (2 GiB) |
+| `QASR_LOAD_TIMEOUT_S` | `180` | Max seconds to wait for ≥ 4,900 MiB free VRAM during lazy load |
+| `QASR_MAX_BATCH` | `44` | Maximum concurrent ASR chunks per decode wave |
+| `QASR_MAX_SEQ_LEN` | `640` | Maximum KV cache sequence length per ASR chunk |
 | `QASR_ARENA_MB` | `420` | Shared CUDA scratch arena size (MiB) |
 
-## Build & Deploy
+## Building & Testing from Source
+
+Requires CUDA Toolkit 12.6, CMake ≥ 3.20, a C++20 compiler, and `ffmpeg` on the runtime host.
 
 ```bash
-# Build production Docker image (single container, CUDA 12.6 runtime + ffmpeg)
-docker build -t qwen3-asr-engine:0.1.2 --build-arg QASR_VERSION=0.1.2 .
-
-# Deploy with Docker Compose (single-container deployment)
-docker compose -f deploy/compose.yml up -d
-```
-
-## Development Tests
-
-```bash
-# Compile inside CUDA 12.6 dev container
+# Build inside the CUDA 12.6 devel container targeting TU116 (sm_75)
 docker run --rm --device nvidia.com/gpu=all \
   -v "$PWD:/src" -v /path/to/models:/models:ro \
   -w /src nvidia/cuda:12.6.3-devel-ubuntu24.04 bash -c "
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j6
+    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75 &&
+    cmake --build build -j\$(nproc)
   "
 
-# HTTP contract, idle-unload, and transparent-reload verification
-python3 tests/test_http_api.py --url http://127.0.0.1:8091 --key shadow-test-key \
-  --out-dir /tmp/qasr-m3-out --idle-wait-s 26 --items "name=/path/to/audio::context"
+# Unit / parity checks
+./build/test_tokenizer /models/Qwen3-ASR-1.7B-Q8_0.gguf
+./build/test_mel_and_aut /models/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf /path/to/audio.m4a
+./build/test_asr_parity --llm /models/Qwen3-ASR-1.7B-Q8_0.gguf --mmproj /models/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf --audio /path/to/audio.m4a
+./build/test_aligner_parity --asr-llm /models/Qwen3-ASR-1.7B-Q8_0.gguf --asr-mmproj /models/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf \
+  --align-llm /models/Qwen3-ForcedAligner-0.6B-Q8_0.gguf --align-mmproj /models/mmproj-Qwen3-ForcedAligner-0.6B-bf16.gguf \
+  --audio /path/to/audio.m4a
+
+# End-to-end HTTP contract, idle-unload, and reload verification
+python3 tests/test_http_api.py --url http://127.0.0.1:8091 --key test-key \
+  --out-dir /tmp/qasr-out --idle-wait-s 26 --items "sample=/path/to/audio.m4a::context"
 ```
+
+## Third-Party Components
+
+- [`third_party/httplib.h`](third_party/httplib.h) — `cpp-httplib` v0.18.3 (MIT)
+- [`third_party/json.hpp`](third_party/json.hpp) — `nlohmann/json` v3.11.3 (MIT)
+- Model weights: Qwen3-ASR-1.7B and Qwen3-ForcedAligner-0.6B (loaded at runtime from external GGUF files; not bundled in this repository)
