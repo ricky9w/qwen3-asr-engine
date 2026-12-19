@@ -1,14 +1,15 @@
 services:
   api:
-    image: ${QASR_IMAGE:-qwen3-asr-engine:0.1.0}
+    image: ${QASR_IMAGE:-qwen3-asr-engine:0.1.1}
     restart: unless-stopped
     ports:
       - "${QASR_LISTEN:-127.0.0.1:8090}:8080"
     environment:
-      QASR_VERSION: ${QASR_VERSION:-0.1.0}
+      QASR_VERSION: ${QASR_VERSION:-0.1.1}
       QASR_API_KEYS_FILE: /run/api-keys
       QASR_MODELS_DIR: /models
-      QASR_IDLE_UNLOAD_S: ${QASR_IDLE_UNLOAD_S:-300}
+      QASR_IDLE_UNLOAD_S: ${QASR_IDLE_UNLOAD_S:-0}
+      QASR_PRELOAD: ${QASR_PRELOAD:-1}
       QASR_MAX_QUEUE: ${QASR_MAX_QUEUE:-10}
       QASR_JOB_TTL_S: ${QASR_JOB_TTL_S:-3600}
       QASR_MAX_BATCH: ${QASR_MAX_BATCH:-44}

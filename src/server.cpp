@@ -206,12 +206,26 @@ void HttpServer::prune_expired_locked(double now) {
 }
 
 void HttpServer::worker_loop() {
+    if (cfg_.preload && !stopping_.load()) {
+        try {
+            fprintf(stdout, "[qasr] preloading models at startup...\n");
+            fflush(stdout);
+            runtime_.ensure_loaded();
+            last_active_ms_.store(steady_ms());
+        } catch (const std::exception& ex) {
+            fprintf(stderr, "[qasr] warning: startup preload failed (will retry on demand): %s\n", ex.what());
+            fflush(stderr);
+        }
+    }
     while (true) {
         std::shared_ptr<JobEntry> job;
         {
             std::unique_lock<std::mutex> lk(jobs_mu_);
-            jobs_cv_.wait(lk, [this] { return stopping_.load() || !queue_.empty(); });
+            jobs_cv_.wait(lk, [this] {
+                return stopping_.load() || (!queue_.empty() && unload_waiters_.load() == 0);
+            });
             if (stopping_.load() && queue_.empty()) return;
+            if (queue_.empty()) continue;
             job = queue_.front();
             queue_.pop_front();
             {
@@ -281,6 +295,7 @@ void HttpServer::worker_loop() {
             last_active_ms_.store(steady_ms());
             prune_expired_locked(steady_s());
         }
+        idle_cv_.notify_all();
     }
 }
 
@@ -462,6 +477,60 @@ bool HttpServer::listen_and_serve() {
         res.set_content(job->result_raw, media_type_for(job->format));
     });
 
+    svr->Post("/v1/unload", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!authorized(req.get_header_value("Authorization"))) {
+            set_error(res, 401, "missing or invalid API key", true);
+            return;
+        }
+        bool wait = true;
+        if (req.has_param("wait")) {
+            std::string w = lower_ascii(req.get_param_value("wait"));
+            if (w == "0" || w == "false" || w == "no") wait = false;
+        }
+        double timeout_s = 60.0;
+        if (req.has_param("timeout")) {
+            timeout_s = std::clamp(std::atof(req.get_param_value("timeout").c_str()), 0.0, 300.0);
+        }
+
+        struct WaiterGuard {
+            std::atomic<int>& cnt;
+            std::condition_variable& cv;
+            WaiterGuard(std::atomic<int>& c, std::condition_variable& v) : cnt(c), cv(v) { cnt.fetch_add(1); }
+            ~WaiterGuard() {
+                cnt.fetch_sub(1);
+                cv.notify_all();
+            }
+        } guard(unload_waiters_, jobs_cv_);
+
+        {
+            std::unique_lock<std::mutex> lk(jobs_mu_);
+            if (busy_.load()) {
+                if (!wait) {
+                    set_error(res, 409, "engine is busy with an active job");
+                    return;
+                }
+                auto dur = std::chrono::milliseconds(static_cast<int64_t>(timeout_s * 1000.0));
+                bool idle = idle_cv_.wait_for(lk, dur, [this] {
+                    return !busy_.load() || stopping_.load();
+                });
+                if (!idle || busy_.load()) {
+                    set_error(res, 409, "timed out waiting for active job to finish");
+                    return;
+                }
+            }
+        }
+
+        bool was_loaded = runtime_.is_asr_loaded() || runtime_.is_aligner_loaded();
+        if (was_loaded) {
+            fprintf(stdout, "[qasr] unload requested via API, releasing GPU memory\n");
+            fflush(stdout);
+            runtime_.unload();
+        }
+        json body = {{"status", "unloaded"}, {"was_loaded", was_loaded}};
+        res.status = 200;
+        res.set_content(body.dump(), "application/json; charset=utf-8");
+    });
+
     svr->set_error_handler([](const httplib::Request&, httplib::Response& res) {
         if (res.body.empty()) {
             set_error(res, res.status == 0 ? 500 : res.status,
@@ -472,9 +541,10 @@ bool HttpServer::listen_and_serve() {
     worker_ = std::thread(&HttpServer::worker_loop, this);
     idle_monitor_ = std::thread(&HttpServer::idle_loop, this);
 
-    fprintf(stdout, "[qasr] qwen3-asr-engine %s listening on %s:%d (batch=%d, max_seq=%d, idle_unload=%.0fs)\n",
+    fprintf(stdout, "[qasr] qwen3-asr-engine %s listening on %s:%d (batch=%d, max_seq=%d, idle_unload=%.0fs, preload=%s)\n",
             cfg_.version.c_str(), cfg_.host.c_str(), cfg_.port,
-            cfg_.engine.max_batch, cfg_.engine.max_seq_len, cfg_.idle_unload_s);
+            cfg_.engine.max_batch, cfg_.engine.max_seq_len, cfg_.idle_unload_s,
+            cfg_.preload ? "true" : "false");
     fflush(stdout);
 
     bool ok = svr->listen(cfg_.host, cfg_.port);
@@ -489,6 +559,7 @@ void HttpServer::stop() {
         static_cast<httplib::Server*>(httplib_server_)->stop();
     }
     jobs_cv_.notify_all();
+    idle_cv_.notify_all();
 }
 
 } // namespace qasr

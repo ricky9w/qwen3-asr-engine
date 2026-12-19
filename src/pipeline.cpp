@@ -234,12 +234,18 @@ void EngineRuntime::ensure_loaded_locked() {
                 throw std::runtime_error("insufficient free VRAM (" + std::to_string(free_b / (1024 * 1024)) + " MiB free)");
             }
 
+            double t_load0 = now_s();
             QASR_CHECK_CUBLAS(cublasCreate(&cublas_));
             QASR_CHECK_CUDA(cudaStreamCreate(&stream_));
             arena_.alloc(cfg_.arena_bytes);
             asr_.load(cfg_.asr_llm_gguf, cfg_.asr_mmproj_gguf, PrecisionMode::W8A8,
                       cublas_, stream_, arena_, cfg_.max_batch, cfg_.max_seq_len);
+            double t_asr = now_s();
             aligner_.load(cfg_.aligner_llm_gguf, cfg_.aligner_mmproj_gguf, cublas_, stream_, arena_);
+            double t_end = now_s();
+            fprintf(stdout, "[qasr] models loaded in %.2fs (asr=%.2fs, aligner=%.2fs)\n",
+                    t_end - t_load0, t_asr - t_load0, t_end - t_asr);
+            fflush(stdout);
             loaded_.store(true, std::memory_order_release);
             return;
         } catch (const std::exception& ex) {

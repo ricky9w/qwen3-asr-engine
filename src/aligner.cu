@@ -43,7 +43,7 @@ void AlignerEngine::load(const std::string& llm_gguf_path, const std::string& mm
 
     auto llm = GgufFile::open(llm_gguf_path);
     auto mmproj = GgufFile::open(mmproj_gguf_path);
-    tokenizer_ = std::make_unique<Tokenizer>(*llm);
+    if (!tokenizer_) tokenizer_ = std::make_unique<Tokenizer>(*llm);
 
     if (auto kv = llm->get_kv("qwen3vl.block_count")) n_layers_ = int(kv->as_uint(28));
     if (auto kv = llm->get_kv("qwen3vl.embedding_length")) d_model_ = int(kv->as_uint(1024));
@@ -56,7 +56,10 @@ void AlignerEngine::load(const std::string& llm_gguf_path, const std::string& mm
     vocab_size_ = tokenizer_->vocab_size();
 
     // Keep token_embd in CPU RAM (saves 156-311 MB GPU VRAM; only ~450 lookups/chunk!)
-    tensor_to_f16(llm->tensor("token_embd.weight"), h_tok_emb_f16_);
+    // Reuse across GPU unload/reload since it holds zero CUDA resources.
+    if (h_tok_emb_f16_.empty()) {
+        tensor_to_f16(llm->tensor("token_embd.weight"), h_tok_emb_f16_);
+    }
 
     // Classification head [5000, 1024] in FP16_PEDANTIC (~10 MB)
     const auto& head_t = llm->tensor("output.weight");
@@ -109,10 +112,9 @@ void AlignerEngine::unload() {
     if (out_norm_w_) { cudaFree(out_norm_w_); out_norm_w_ = nullptr; }
     for (auto& L : layers_) L.free();
     layers_.clear();
-    h_tok_emb_f16_.clear(); h_tok_emb_f16_.shrink_to_fit();
+    // Keep CPU-only h_tok_emb_f16_ and tokenizer_ cached across GPU unload/reload.
     auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     cf(d_audio_emb_); cf(d_pos_); cf(d_cu_q_); cf(d_ts_idx_); cf(d_out_bins_);
-    tokenizer_.reset();
     loaded_ = false;
 }
 

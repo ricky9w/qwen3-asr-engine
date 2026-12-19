@@ -1,0 +1,21 @@
+[Unit]
+Description=Ollama GPU-Yield Reverse Proxy (releases qwen3-asr VRAM on demand)
+After=network-online.target ollama.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+User=qasr
+Group=qasr
+ExecStart=/usr/local/bin/bun /opt/qwen3-asr/ollama-gpu-proxy.mjs
+# Override defaults as needed:
+# Environment=PROXY_LISTEN_HOST=0.0.0.0
+# Environment=PROXY_LISTEN_PORT=11434
+# Environment=OLLAMA_UPSTREAM=http://127.0.0.1:11435
+# Environment=QASR_UNLOAD_URL=http://127.0.0.1:8090/v1/unload?wait=1&timeout=60
+# Environment=QASR_API_KEYS_FILE=/opt/qwen3-asr/api-keys
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

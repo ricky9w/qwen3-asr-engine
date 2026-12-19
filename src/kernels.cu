@@ -62,16 +62,12 @@ void upload_linear_concat(
     dst.use_i8 = as_i8;
     if (as_i8) {
         if ((K & 3) != 0) throw std::runtime_error("INT8 concat linear K must be multiple of 4");
-        std::vector<int8_t> hq;
-        std::vector<float> hs;
-        hq.reserve(static_cast<size_t>(total_N * K));
-        hs.reserve(static_cast<size_t>(total_N));
+        std::vector<int8_t> hq(static_cast<size_t>(total_N * K));
+        std::vector<float> hs(static_cast<size_t>(total_N));
+        int64_t row_off = 0;
         for (size_t i = 0; i < ws.size(); ++i) {
-            std::vector<int8_t> q;
-            std::vector<float> s;
-            tensor_to_row_i8(*ws[i], Ns[i], K, q, s);
-            hq.insert(hq.end(), q.begin(), q.end());
-            hs.insert(hs.end(), s.begin(), s.end());
+            tensor_to_row_i8_into(*ws[i], Ns[i], K, hq.data() + row_off * K, hs.data() + row_off);
+            row_off += Ns[i];
         }
         QASR_CHECK_CUDA(cudaMalloc(&dst.w_i8, hq.size()));
         QASR_CHECK_CUDA(cudaMalloc(&dst.s_w, hs.size() * 4));

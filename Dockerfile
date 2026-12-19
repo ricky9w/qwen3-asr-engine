@@ -15,7 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/build/qasr-engine /usr/local/bin/qasr-engine
-ARG QASR_VERSION=0.1.0
+ARG QASR_VERSION=0.1.1
 ENV QASR_VERSION=${QASR_VERSION} \
     QASR_HOST=0.0.0.0 \
     QASR_PORT=8080 \

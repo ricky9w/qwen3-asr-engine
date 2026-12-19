@@ -101,7 +101,7 @@ void AsrEngine::load(const std::string& llm_gguf_path, const std::string& mmproj
 
     auto llm = GgufFile::open(llm_gguf_path);
     auto mmproj = GgufFile::open(mmproj_gguf_path);
-    tokenizer_ = std::make_unique<Tokenizer>(*llm);
+    if (!tokenizer_) tokenizer_ = std::make_unique<Tokenizer>(*llm);
 
     if (auto kv = llm->get_kv("qwen3vl.block_count")) n_layers_ = int(kv->as_uint(28));
     if (auto kv = llm->get_kv("qwen3vl.embedding_length")) d_model_ = int(kv->as_uint(2048));
@@ -159,7 +159,7 @@ void AsrEngine::unload() {
     for (auto& L : layers_) L.free();
     layers_.clear();
     free_kv_and_meta();
-    tokenizer_.reset();
+    // Keep parsed CPU-only tokenizer_ cached across GPU unload/reload.
     loaded_ = false;
 }
 

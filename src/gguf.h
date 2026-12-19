@@ -105,6 +105,8 @@ void quantize_rows_f32_to_i8(const float* src, int64_t rows, int64_t cols, int8_
 // Direct helper: load tensor as row-major [rows, cols] quantized INT8 + FP32 row scale.
 // For Q8_0 tensors we dequantize cleanly to F32 first, then per-row symmetric INT8 quantize
 // (single global scale per output channel avoids inner-block scale mismatch with cublasGemmEx INT8).
+void tensor_to_row_i8_into(const GgufTensor& t, int64_t rows, int64_t cols,
+                           int8_t* dst_q, float* dst_s);
 void tensor_to_row_i8(const GgufTensor& t, int64_t rows, int64_t cols,
                       std::vector<int8_t>& out_q, std::vector<float>& out_s);
 

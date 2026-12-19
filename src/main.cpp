@@ -79,13 +79,15 @@ int main() {
     qasr::ServerConfig cfg;
     cfg.host = env_str("QASR_HOST", "0.0.0.0");
     cfg.port = env_int("QASR_PORT", 8080);
-    cfg.version = env_str("QASR_VERSION", "0.1.0");
+    cfg.version = env_str("QASR_VERSION", "0.1.1");
     cfg.api_keys = load_api_keys();
     cfg.max_queue = env_size("QASR_MAX_QUEUE", 10);
     cfg.job_ttl_s = env_double("QASR_JOB_TTL_S", 3600.0);
     cfg.max_audio_s = env_double("QASR_MAX_AUDIO_S", 21600.0);
     cfg.max_upload_bytes = env_size("QASR_MAX_UPLOAD_BYTES", size_t(2) << 30);
-    cfg.idle_unload_s = env_double("QASR_IDLE_UNLOAD_S", 300.0);
+    cfg.idle_unload_s = env_double("QASR_IDLE_UNLOAD_S", 0.0);
+    std::string preload_str = env_str("QASR_PRELOAD", "0");
+    cfg.preload = (preload_str == "1" || preload_str == "true" || preload_str == "TRUE" || preload_str == "yes");
 
     std::string models_dir = env_str("QASR_MODELS_DIR", "/models");
     cfg.engine.asr_llm_gguf = env_str("QASR_ASR_LLM_GGUF", models_dir + "/Qwen3-ASR-1.7B-Q8_0.gguf");

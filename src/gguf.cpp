@@ -1,13 +1,19 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace qasr {
@@ -235,6 +241,7 @@ std::unique_ptr<GgufFile> GgufFile::open(const std::string& path) {
     void* p = mmap(nullptr, f->map_size_, PROT_READ, MAP_PRIVATE, f->fd_, 0);
     if (p == MAP_FAILED) throw std::runtime_error("mmap failed: " + path);
     f->map_ = static_cast<uint8_t*>(p);
+    madvise(f->map_, f->map_size_, MADV_SEQUENTIAL);
 
     Reader r{f->map_, f->map_ + f->map_size_};
     uint32_t magic = r.read<uint32_t>();
@@ -351,34 +358,142 @@ float bf16_to_f32(uint16_t b) {
     return out;
 }
 
+namespace {
+
+const std::array<float, 65536>& fp16_lut() {
+    static const std::array<float, 65536> lut = [] {
+        std::array<float, 65536> a{};
+        for (uint32_t h = 0; h < 65536u; ++h) a[h] = fp16_to_f32(static_cast<uint16_t>(h));
+        return a;
+    }();
+    return lut;
+}
+
+class LoadPool {
+public:
+    LoadPool() {
+        unsigned hc = std::thread::hardware_concurrency();
+        unsigned n = std::min(12u, std::max(1u, hc));
+        workers_.reserve(n > 1 ? n - 1 : 0);
+        for (unsigned i = 1; i < n; ++i) {
+            workers_.emplace_back([this] { worker_main(); });
+        }
+    }
+    ~LoadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    template <typename Fn>
+    void parallel_for(int64_t total, int64_t grain, Fn&& fn) {
+        if (total <= 0) return;
+        if (workers_.empty() || total <= grain) {
+            fn(0, total);
+            return;
+        }
+        std::lock_guard<std::mutex> run_lk(run_mu_);
+        std::atomic<int64_t> next{0};
+        std::atomic<int64_t> remaining{int64_t(workers_.size()) + 1};
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        std::function<void()> task = [&] {
+            while (true) {
+                int64_t a = next.fetch_add(grain, std::memory_order_relaxed);
+                if (a >= total) break;
+                int64_t b = std::min(total, a + grain);
+                fn(a, b);
+            }
+            if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> dlk(done_mu);
+                done_cv.notify_one();
+            }
+        };
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            task_ = &task;
+            ++gen_;
+        }
+        cv_.notify_all();
+        task(); // calling thread participates too
+        std::unique_lock<std::mutex> dlk(done_mu);
+        done_cv.wait(dlk, [&] { return remaining.load(std::memory_order_acquire) == 0; });
+        std::lock_guard<std::mutex> lk(mu_);
+        task_ = nullptr;
+    }
+
+private:
+    void worker_main() {
+        uint64_t my_gen = 0;
+        while (true) {
+            std::function<void()>* fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || gen_ != my_gen; });
+                if (stop_) return;
+                my_gen = gen_;
+                fn = task_;
+            }
+            if (fn) (*fn)();
+        }
+    }
+
+    std::mutex run_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<std::thread> workers_;
+    std::function<void()>* task_ = nullptr;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+};
+
+LoadPool& load_pool() {
+    static LoadPool pool;
+    return pool;
+}
+
+} // namespace
+
 void dequant_to_f32(const GgufTensor& t, float* out) {
     const int64_t n = t.numel();
+    const auto& lut = fp16_lut();
     switch (t.type) {
         case GgmlType::F32:
             std::memcpy(out, t.data, size_t(n) * 4);
             break;
         case GgmlType::F16: {
             const auto* src = reinterpret_cast<const uint16_t*>(t.data);
-            for (int64_t i = 0; i < n; ++i) out[i] = fp16_to_f32(src[i]);
+            load_pool().parallel_for(n, 65536, [&](int64_t a, int64_t b) {
+                for (int64_t i = a; i < b; ++i) out[i] = lut[src[i]];
+            });
             break;
         }
         case GgmlType::BF16: {
             const auto* src = reinterpret_cast<const uint16_t*>(t.data);
-            for (int64_t i = 0; i < n; ++i) out[i] = bf16_to_f32(src[i]);
+            load_pool().parallel_for(n, 65536, [&](int64_t a, int64_t b) {
+                for (int64_t i = a; i < b; ++i) out[i] = bf16_to_f32(src[i]);
+            });
             break;
         }
         case GgmlType::Q8_0: {
             const int64_t nb = n / 32;
-            const uint8_t* p = t.data;
-            for (int64_t b = 0; b < nb; ++b) {
-                uint16_t d_bits;
-                std::memcpy(&d_bits, p, 2);
-                const float d = fp16_to_f32(d_bits);
-                const auto* qs = reinterpret_cast<const int8_t*>(p + 2);
-                float* dst = out + b * 32;
-                for (int j = 0; j < 32; ++j) dst[j] = float(qs[j]) * d;
-                p += 34;
-            }
+            load_pool().parallel_for(nb, 2048, [&](int64_t a, int64_t b) {
+                for (int64_t blk = a; blk < b; ++blk) {
+                    const uint8_t* p = t.data + blk * 34;
+                    uint16_t d_bits;
+                    std::memcpy(&d_bits, p, 2);
+                    const float d = lut[d_bits];
+                    const auto* qs = reinterpret_cast<const int8_t*>(p + 2);
+                    float* dst = out + blk * 32;
+                    for (int j = 0; j < 32; ++j) dst[j] = float(qs[j]) * d;
+                }
+            });
             break;
         }
         default:
@@ -388,45 +503,176 @@ void dequant_to_f32(const GgufTensor& t, float* out) {
 
 void dequant_to_f16(const GgufTensor& t, uint16_t* out) {
     const int64_t n = t.numel();
-    if (t.type == GgmlType::F16) {
-        std::memcpy(out, t.data, size_t(n) * 2);
-        return;
+    switch (t.type) {
+        case GgmlType::F16:
+            std::memcpy(out, t.data, size_t(n) * 2);
+            break;
+        case GgmlType::F32: {
+            const auto* src = reinterpret_cast<const float*>(t.data);
+            load_pool().parallel_for(n, 65536, [&](int64_t a, int64_t b) {
+                for (int64_t i = a; i < b; ++i) out[i] = f32_to_fp16(src[i]);
+            });
+            break;
+        }
+        case GgmlType::BF16: {
+            const auto* src = reinterpret_cast<const uint16_t*>(t.data);
+            load_pool().parallel_for(n, 65536, [&](int64_t a, int64_t b) {
+                for (int64_t i = a; i < b; ++i) out[i] = f32_to_fp16(bf16_to_f32(src[i]));
+            });
+            break;
+        }
+        case GgmlType::Q8_0: {
+            const auto& lut = fp16_lut();
+            const int64_t nb = n / 32;
+            load_pool().parallel_for(nb, 2048, [&](int64_t a, int64_t b) {
+                for (int64_t blk = a; blk < b; ++blk) {
+                    const uint8_t* p = t.data + blk * 34;
+                    uint16_t d_bits;
+                    std::memcpy(&d_bits, p, 2);
+                    const float d = lut[d_bits];
+                    const auto* qs = reinterpret_cast<const int8_t*>(p + 2);
+                    uint16_t* dst = out + blk * 32;
+                    for (int j = 0; j < 32; ++j) dst[j] = f32_to_fp16(float(qs[j]) * d);
+                }
+            });
+            break;
+        }
+        default:
+            throw std::runtime_error("dequant_to_f16 unsupported type: " + t.name);
     }
-    std::vector<float> tmp(n);
-    dequant_to_f32(t, tmp.data());
-    for (int64_t i = 0; i < n; ++i) out[i] = f32_to_fp16(tmp[i]);
 }
 
 void quantize_rows_f32_to_i8(const float* src, int64_t rows, int64_t cols, int8_t* dst_q, float* dst_s) {
-    for (int64_t r = 0; r < rows; ++r) {
-        const float* row = src + r * cols;
-        float mx = 0.0f;
-        for (int64_t c = 0; c < cols; ++c) {
-            float a = std::fabs(row[c]);
-            if (a > mx) mx = a;
+    load_pool().parallel_for(rows, 64, [&](int64_t ra, int64_t rb) {
+        for (int64_t r = ra; r < rb; ++r) {
+            const float* row = src + r * cols;
+            float mx = 0.0f;
+            for (int64_t c = 0; c < cols; ++c) {
+                float a = std::fabs(row[c]);
+                if (a > mx) mx = a;
+            }
+            float scale = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+            float inv = 1.0f / scale;
+            dst_s[r] = scale;
+            int8_t* qrow = dst_q + r * cols;
+            for (int64_t c = 0; c < cols; ++c) {
+                int v = int(std::lrintf(row[c] * inv));
+                v = std::max(-127, std::min(127, v));
+                qrow[c] = int8_t(v);
+            }
         }
-        float scale = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
-        float inv = 1.0f / scale;
-        dst_s[r] = scale;
-        int8_t* qrow = dst_q + r * cols;
-        for (int64_t c = 0; c < cols; ++c) {
-            int v = int(std::lrintf(row[c] * inv));
-            v = std::max(-127, std::min(127, v));
-            qrow[c] = int8_t(v);
-        }
+    });
+}
+
+void tensor_to_row_i8_into(const GgufTensor& t, int64_t rows, int64_t cols, int8_t* dst_q, float* dst_s) {
+    if (t.numel() != rows * cols) {
+        throw std::runtime_error("tensor_to_row_i8 shape mismatch: " + t.name);
     }
+    const auto& lut = fp16_lut();
+    if (t.type == GgmlType::Q8_0 && (cols % 32) == 0) {
+        const int64_t nb_row = cols / 32;
+        const size_t row_bytes = size_t(nb_row) * 34;
+        load_pool().parallel_for(rows, 64, [&](int64_t ra, int64_t rb) {
+            std::vector<float> row_buf(static_cast<size_t>(cols));
+            for (int64_t r = ra; r < rb; ++r) {
+                const uint8_t* p = t.data + size_t(r) * row_bytes;
+                float mx = 0.0f;
+                for (int64_t b = 0; b < nb_row; ++b) {
+                    uint16_t d_bits;
+                    std::memcpy(&d_bits, p, 2);
+                    const float d = lut[d_bits];
+                    const auto* qs = reinterpret_cast<const int8_t*>(p + 2);
+                    float* dst = row_buf.data() + b * 32;
+                    for (int j = 0; j < 32; ++j) {
+                        float v = float(qs[j]) * d;
+                        dst[j] = v;
+                        float a = std::fabs(v);
+                        if (a > mx) mx = a;
+                    }
+                    p += 34;
+                }
+                const float scale = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+                const float inv = 1.0f / scale;
+                dst_s[r] = scale;
+                int8_t* qrow = dst_q + r * cols;
+                for (int64_t c = 0; c < cols; ++c) {
+                    int v = int(std::lrintf(row_buf[c] * inv));
+                    if (v > 127) v = 127;
+                    else if (v < -127) v = -127;
+                    qrow[c] = int8_t(v);
+                }
+            }
+        });
+        return;
+    }
+    if (t.type == GgmlType::BF16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(t.data);
+        load_pool().parallel_for(rows, 64, [&](int64_t ra, int64_t rb) {
+            std::vector<float> row_buf(static_cast<size_t>(cols));
+            for (int64_t r = ra; r < rb; ++r) {
+                const uint16_t* srow = src + r * cols;
+                float mx = 0.0f;
+                for (int64_t c = 0; c < cols; ++c) {
+                    float v = bf16_to_f32(srow[c]);
+                    row_buf[c] = v;
+                    float a = std::fabs(v);
+                    if (a > mx) mx = a;
+                }
+                const float scale = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+                const float inv = 1.0f / scale;
+                dst_s[r] = scale;
+                int8_t* qrow = dst_q + r * cols;
+                for (int64_t c = 0; c < cols; ++c) {
+                    int v = int(std::lrintf(row_buf[c] * inv));
+                    if (v > 127) v = 127;
+                    else if (v < -127) v = -127;
+                    qrow[c] = int8_t(v);
+                }
+            }
+        });
+        return;
+    }
+    if (t.type == GgmlType::F16) {
+        const auto* src = reinterpret_cast<const uint16_t*>(t.data);
+        load_pool().parallel_for(rows, 64, [&](int64_t ra, int64_t rb) {
+            std::vector<float> row_buf(static_cast<size_t>(cols));
+            for (int64_t r = ra; r < rb; ++r) {
+                const uint16_t* srow = src + r * cols;
+                float mx = 0.0f;
+                for (int64_t c = 0; c < cols; ++c) {
+                    float v = lut[srow[c]];
+                    row_buf[c] = v;
+                    float a = std::fabs(v);
+                    if (a > mx) mx = a;
+                }
+                const float scale = (mx > 0.0f) ? (mx / 127.0f) : 1.0f;
+                const float inv = 1.0f / scale;
+                dst_s[r] = scale;
+                int8_t* qrow = dst_q + r * cols;
+                for (int64_t c = 0; c < cols; ++c) {
+                    int v = int(std::lrintf(row_buf[c] * inv));
+                    if (v > 127) v = 127;
+                    else if (v < -127) v = -127;
+                    qrow[c] = int8_t(v);
+                }
+            }
+        });
+        return;
+    }
+    if (t.type == GgmlType::F32) {
+        quantize_rows_f32_to_i8(reinterpret_cast<const float*>(t.data), rows, cols, dst_q, dst_s);
+        return;
+    }
+    std::vector<float> f32(static_cast<size_t>(rows * cols));
+    dequant_to_f32(t, f32.data());
+    quantize_rows_f32_to_i8(f32.data(), rows, cols, dst_q, dst_s);
 }
 
 void tensor_to_row_i8(const GgufTensor& t, int64_t rows, int64_t cols,
                       std::vector<int8_t>& out_q, std::vector<float>& out_s) {
-    if (t.numel() != rows * cols) {
-        throw std::runtime_error("tensor_to_row_i8 shape mismatch: " + t.name);
-    }
-    std::vector<float> f32(rows * cols);
-    dequant_to_f32(t, f32.data());
-    out_q.resize(size_t(rows * cols));
-    out_s.resize(size_t(rows));
-    quantize_rows_f32_to_i8(f32.data(), rows, cols, out_q.data(), out_s.data());
+    out_q.resize(static_cast<size_t>(rows * cols));
+    out_s.resize(static_cast<size_t>(rows));
+    tensor_to_row_i8_into(t, rows, cols, out_q.data(), out_s.data());
 }
 
 void tensor_to_f16(const GgufTensor& t, std::vector<uint16_t>& out) {

@@ -17,13 +17,14 @@ namespace qasr {
 struct ServerConfig {
     std::string host = "0.0.0.0";
     int port = 8080;
-    std::string version = "0.1.0";
+    std::string version = "0.1.1";
     std::vector<std::string> api_keys;
     size_t max_queue = 10;
     double job_ttl_s = 3600.0;
     double max_audio_s = 21600.0;
     size_t max_upload_bytes = size_t(2) << 30;
-    double idle_unload_s = 300.0;
+    double idle_unload_s = 0.0; // 0 = stay resident until POST /v1/unload
+    bool preload = false;
     EngineRuntime::Config engine;
 };
 
@@ -71,10 +72,12 @@ private:
 
     std::mutex jobs_mu_;
     std::condition_variable jobs_cv_;
+    std::condition_variable idle_cv_;
     std::unordered_map<std::string, std::shared_ptr<JobEntry>> jobs_;
     std::deque<std::shared_ptr<JobEntry>> queue_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> busy_{false};
+    std::atomic<int> unload_waiters_{0};
     std::atomic<int64_t> last_active_ms_{0};
 
     std::thread worker_;
