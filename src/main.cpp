@@ -79,7 +79,7 @@ int main() {
     qasr::ServerConfig cfg;
     cfg.host = env_str("QASR_HOST", "0.0.0.0");
     cfg.port = env_int("QASR_PORT", 8080);
-    cfg.version = env_str("QASR_VERSION", "0.1.2");
+    cfg.version = env_str("QASR_VERSION", "dev");
     cfg.api_keys = load_api_keys();
     cfg.max_queue = env_size("QASR_MAX_QUEUE", 10);
     cfg.job_ttl_s = env_double("QASR_JOB_TTL_S", 3600.0);
