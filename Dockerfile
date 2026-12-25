@@ -15,7 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg curl ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/build/qasr-engine /usr/local/bin/qasr-engine
-ARG QASR_VERSION=0.1.2
+# deploy/host-deploy.sh takes the definition from the image, so a version keeps its settings.
+COPY deploy/compose.yml /app/deploy/compose.yml
+ARG QASR_VERSION=dev
 ENV QASR_VERSION=${QASR_VERSION} \
     QASR_HOST=0.0.0.0 \
     QASR_PORT=8080 \

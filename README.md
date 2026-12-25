@@ -52,14 +52,19 @@ models/
 └── mmproj-Qwen3-ForcedAligner-0.6B-bf16.gguf
 ```
 
-### 2. Create API Key & Build Image
+### 2. Create API Key & Get the Image
 
 ```bash
 # One Bearer token per line; lines starting with # are ignored
 openssl rand -hex 24 > api-keys && chmod 600 api-keys
 
-# Build single-container runtime image (CUDA 12.6 + ffmpeg)
-docker build -t qwen3-asr-engine:0.1.2 --build-arg QASR_VERSION=0.1.2 .
+docker pull ghcr.io/ricky9w/qwen3-asr-engine:0.1.3
+```
+
+To build it from source instead (CUDA 12.6 + ffmpeg), give it the name `compose.yml` uses:
+
+```bash
+docker build -t ghcr.io/ricky9w/qwen3-asr-engine:dev --build-arg QASR_VERSION=dev .   # then QASR_VERSION=dev in .env
 ```
 
 ### 3. Run with Docker Compose
@@ -67,13 +72,12 @@ docker build -t qwen3-asr-engine:0.1.2 --build-arg QASR_VERSION=0.1.2 .
 ```bash
 cat > .env <<'EOF'
 QASR_LISTEN=127.0.0.1:8090
-QASR_VERSION=0.1.2
-QASR_IMAGE=qwen3-asr-engine:0.1.2
+QASR_VERSION=0.1.3
 QASR_IDLE_UNLOAD_S=0
 QASR_PRELOAD=1
 EOF
 
-docker compose -f deploy/compose.yml up -d
+docker compose --project-directory . -f deploy/compose.yml up -d
 curl -fsS http://127.0.0.1:8090/health
 ```
 
@@ -100,7 +104,7 @@ Missing or invalid keys return `401` with `WWW-Authenticate: Bearer` and `{"erro
 Unauthenticated, lock-free status check (`< 2 ms` even while transcribing).
 
 ```json
-{"status":"ok","version":"0.1.2","recognition":"loaded","aligner":"loaded","queued":0}
+{"status":"ok","version":"0.1.3","recognition":"loaded","aligner":"loaded","queued":0}
 ```
 
 `recognition` and `aligner` report `"loaded"` or `"unloaded"`.
@@ -202,7 +206,7 @@ curl -fsS -X POST "http://127.0.0.1:8090/v1/unload?wait=1&timeout=60" \
 | --- | --- | --- |
 | `QASR_API_KEYS` / `QASR_API_KEYS_FILE` | *(required)* | Comma-separated Bearer keys or path to newline-delimited key file |
 | `QASR_HOST` / `QASR_PORT` | `0.0.0.0` / `8080` | Bind address and port inside container |
-| `QASR_VERSION` | `0.1.2` | Version string reported by `GET /health` |
+| `QASR_VERSION` | set in the image | Version string reported by `GET /health`; in `.env` it selects the image tag |
 | `QASR_MODELS_DIR` | `/models` | Base directory for the four GGUF files |
 | `QASR_ASR_LLM_GGUF` | `$QASR_MODELS_DIR/Qwen3-ASR-1.7B-Q8_0.gguf` | ASR decoder weights |
 | `QASR_ASR_MMPROJ_GGUF` | `$QASR_MODELS_DIR/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf` | ASR audio encoder weights |
@@ -218,6 +222,19 @@ curl -fsS -X POST "http://127.0.0.1:8090/v1/unload?wait=1&timeout=60" \
 | `QASR_MAX_BATCH` | `44` | Maximum concurrent ASR chunks per decode wave |
 | `QASR_MAX_SEQ_LEN` | `640` | Maximum KV cache sequence length per ASR chunk |
 | `QASR_ARENA_MB` | `420` | Shared CUDA scratch arena size (MiB) |
+
+## Releasing & Deploying
+
+The version is the git tag. Pushing `vX.Y.Z` on a commit of `main` builds the image on GitHub and publishes `ghcr.io/ricky9w/qwen3-asr-engine:X.Y.Z`. It does not deploy: that restarts the service and loses the transcription in progress.
+
+```bash
+git tag v0.1.3 && git push origin v0.1.3
+QASR_DEPLOY_HOST=user@gpu-host deploy/deploy.sh 0.1.3
+```
+
+`deploy/deploy.sh` runs `deploy/host-deploy.sh` on the host, in `/opt/qwen3-asr` with `api-keys`, `models/` and `.env` beside the compose file. It pulls the image, takes the `compose.yml` that version was released with, switches, and checks that `/health` reports the new version with its models loaded and that a caller without a key gets 401. If not, it puts the previous version back. To roll back by hand, deploy the older version. Images before `0.1.3` were not published and cannot be deployed this way.
+
+`deploy/approve.sh` is for a host where an automated account may deploy; its header explains it.
 
 ## Building & Testing from Source
 
