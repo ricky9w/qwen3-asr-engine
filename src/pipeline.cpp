@@ -2,6 +2,7 @@
 
 #include "json.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -91,6 +92,8 @@ Transcript assemble_transcript(
         while (!all_words.empty() && all_words.back().span_end > seam.keep) {
             all_words.pop_back();
         }
+        // Pull back chunk starts that fall past seam.keep: those chunks are now empty
+        for (auto& s : starts) s = std::min(s, seam.keep);
         text = text.substr(0, seam.keep) + seam.sep;
         double offset = double(c.start) / double(AUDIO_RATE);
         int64_t shift = int64_t(text.size()) - int64_t(seam.drop);
