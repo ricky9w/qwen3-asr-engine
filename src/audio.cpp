@@ -93,35 +93,106 @@ bool is_cjk_cp(uint32_t c) {
 
 bool is_alnum_cp(uint32_t c) {
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '\'') return true;
+    // Accented Latin, Greek, Cyrillic, Arabic, Hindi, Thai...: compute_seam must see these letters to
+    // know how much text a cut would delete. Excluded: Arabic and Devanagari punctuation.
+    if (c >= 0xC0 && c < 0x2000) {
+        return c != 0xD7 && c != 0xF7 && c != 0x60C && c != 0x61B && c != 0x61F && c != 0x6D4 &&
+               c != 0x964 && c != 0x965;
+    }
     return is_cjk_cp(c);
 }
 
-struct SeamUnit { std::string lower; size_t end; bool cjk; };
+// `end` is the byte offset just past the unit. `weight` approximates speaking time: 1 per CJK
+// character, 2 per word, more for words of 12+ letters (Thai writes whole phrases without spaces).
+struct SeamUnit { std::string lower; size_t end; int weight; };
 
 std::vector<SeamUnit> split_seam_units(const std::string& s) {
     std::vector<SeamUnit> out;
     size_t pos = 0;
     size_t word_start = std::string::npos;
     std::string word_low;
+    int word_len = 0;
     while (pos < s.size()) {
         size_t cur = pos;
         uint32_t cp = utf8_next_cp(s, pos);
         bool kept = is_alnum_cp(cp);
         bool cjk = is_cjk_cp(cp);
         if (kept && !cjk) {
-            if (word_start == std::string::npos) { word_start = cur; word_low.clear(); }
+            if (word_start == std::string::npos) { word_start = cur; word_low.clear(); word_len = 0; }
+            ++word_len;
             if (cp < 128) word_low.push_back(char(std::tolower(int(cp))));
             else word_low.append(s, cur, pos - cur);
             continue;
         }
         if (word_start != std::string::npos) {
-            out.push_back({word_low, cur, false});
+            out.push_back({word_low, cur, std::max(2, word_len / 4)});
             word_start = std::string::npos;
         }
-        if (kept) out.push_back({s.substr(cur, pos - cur), pos, true});
+        if (kept) out.push_back({s.substr(cur, pos - cur), pos, 1});
     }
-    if (word_start != std::string::npos) out.push_back({word_low, s.size(), false});
+    if (word_start != std::string::npos) out.push_back({word_low, s.size(), std::max(2, word_len / 4)});
     return out;
+}
+
+// Seam scoring, in quarters of a CJK character. See find_seam().
+constexpr int SEAM_UNIT = 4;     // per unit of weight: gained when matched, lost when not
+constexpr int SEAM_FRAGMENT = 1; // lost instead for the unit each chunk was cut in the middle of
+constexpr int SEAM_MIN_SCORE = 2 * SEAM_UNIT - 2 * SEAM_FRAGMENT; // two CJK characters or one word
+// The most that fits in the 2 s overlap: 12 CJK characters or 6 words per second. Longer overlaps
+// still match, on the part inside the budget.
+constexpr int SEAM_MAX_WEIGHT = 24;
+
+// `a` is the end of the left text and `b` the start of the right one. Overlapped chunks heard the
+// same audio there, so some suffix of `a` and some prefix of `b` spell the same speech, give or take
+// recognition errors. Find the best such alignment, charging for every unit it leaves unmatched: that
+// is text the seam would delete, so a match pays only for a cut smaller than itself, and a phrase
+// that merely recurs further away loses. On success, i and j are the units to join after: the end of
+// the longest matched run.
+bool find_seam(const std::vector<SeamUnit>& a, const std::vector<SeamUnit>& b, size_t& i, size_t& j) {
+    const size_t n = a.size(), m = b.size();
+    if (n == 0 || m == 0) return false;
+    // The cut usually falls inside a word, so the last left unit and first right unit are often wrong.
+    auto cost = [](const SeamUnit& u, bool at_cut) {
+        return at_cut ? SEAM_FRAGMENT + SEAM_UNIT * std::max(0, u.weight - 2) : SEAM_UNIT * u.weight;
+    };
+    auto cost_a = [&](size_t x) { return cost(a[x - 1], x == n); };
+    auto cost_b = [&](size_t y) { return cost(b[y - 1], y == 1); };
+    auto pair = [&](size_t x, size_t y) {
+        if (a[x - 1].lower == b[y - 1].lower) return SEAM_UNIT * a[x - 1].weight;
+        return -std::max(cost_a(x), cost_b(y));
+    };
+
+    // score[x][y]: best alignment of some suffix of a[0, x) with all of b[0, y)
+    std::vector<std::vector<int>> score(n + 1, std::vector<int>(m + 1, 0));
+    for (size_t y = 1; y <= m; ++y) score[0][y] = score[0][y - 1] - cost_b(y);
+    for (size_t x = 1; x <= n; ++x) {
+        for (size_t y = 1; y <= m; ++y) {
+            score[x][y] = std::max({score[x - 1][y - 1] + pair(x, y),
+                                    score[x - 1][y] - cost_a(x), score[x][y - 1] - cost_b(y)});
+        }
+    }
+    size_t x = n, y = 0;
+    for (size_t k = 1; k <= m; ++k) if (score[n][k] > score[n][y]) y = k;
+    if (score[n][y] < SEAM_MIN_SCORE) return false;
+
+    int best = 0, run = 0;
+    size_t run_x = 0, run_y = 0;
+    while (x > 0 && y > 0) {
+        if (score[x][y] == score[x - 1][y - 1] + pair(x, y)) {
+            if (a[x - 1].lower == b[y - 1].lower) {
+                if (run == 0) { run_x = x; run_y = y; }
+                run += a[x - 1].weight;
+                if (run >= best) { best = run; i = run_x; j = run_y; }
+            } else {
+                run = 0;
+            }
+            --x; --y;
+        } else {
+            run = 0;
+            if (score[x][y] == score[x - 1][y] - cost_a(x)) --x; else --y;
+        }
+    }
+    return best > 0;
 }
 
 std::string shell_escape(const std::string& s) {
@@ -289,32 +360,22 @@ std::string parse_asr_output(const std::string& raw, std::string& out_lang, cons
 SeamResult compute_seam(const std::string& left, const std::string& right, bool overlapped) {
     size_t keep = left.size(), drop = 0;
     if (overlapped && !left.empty() && !right.empty()) {
-        // Safely slice last/first ~180 bytes on UTF-8 boundaries (~60 chars)
-        size_t l_off = left.size() > 180 ? left.size() - 180 : 0;
+        // `left` is the whole transcript so far; its last 256 bytes amply cover SEAM_MAX_WEIGHT.
+        size_t l_off = left.size() > 256 ? left.size() - 256 : 0;
         while (l_off < left.size() && (uint8_t(left[l_off]) & 0xC0) == 0x80) ++l_off;
-        size_t r_end = right.size() > 180 ? 180 : right.size();
-        while (r_end < right.size() && (uint8_t(right[r_end]) & 0xC0) == 0x80) ++r_end;
 
         auto a = split_seam_units(left.substr(l_off));
-        auto b = split_seam_units(right.substr(0, r_end));
-        int best_len = 0, best_i = 0, best_j = 0;
-        std::vector<int> prev(b.size() + 1, 0), cur(b.size() + 1, 0);
-        for (size_t i = 0; i < a.size(); ++i) {
-            std::fill(cur.begin(), cur.end(), 0);
-            for (size_t j = 0; j < b.size(); ++j) {
-                if (a[i].lower == b[j].lower) {
-                    int n = prev[j] + 1;
-                    cur[j + 1] = n;
-                    if (n > best_len || (n == best_len && int(j + 1) < best_j)) {
-                        best_len = n; best_i = int(i + 1); best_j = int(j + 1);
-                    }
-                }
-            }
-            prev.swap(cur);
-        }
-        if (best_len >= 2 || (best_len == 1 && !a[best_i - 1].cjk)) {
-            keep = l_off + a[best_i - 1].end;
-            drop = b[best_j - 1].end;
+        auto b = split_seam_units(right);
+        size_t a_begin = a.size(), b_end = 0;
+        for (int w = 0; a_begin > 0 && (w += a[a_begin - 1].weight) <= SEAM_MAX_WEIGHT; ) --a_begin;
+        for (int w = 0; b_end < b.size() && (w += b[b_end].weight) <= SEAM_MAX_WEIGHT; ) ++b_end;
+        a.erase(a.begin(), a.begin() + long(a_begin));
+        b.resize(b_end);
+
+        size_t i = 0, j = 0;
+        if (find_seam(a, b, i, j)) {
+            keep = l_off + a[i - 1].end;
+            drop = b[j - 1].end;
         }
     }
     std::string sep;

@@ -27,11 +27,15 @@ std::pair<Chunk, Chunk> split_half(const float* samples, int64_t n_samples, cons
 bool is_looping(const std::string& text);
 std::string parse_asr_output(const std::string& raw, std::string& out_lang, const std::string& forced_lang = "");
 
+// The joined text is left[0, keep) + sep + right[drop, end).
 struct SeamResult {
     size_t keep = 0;
     size_t drop = 0;
     std::string sep;
 };
+// `overlapped`: right's audio starts with the last ~2 s of left's (Chunk::lead > 0), so the shared words
+// appear in both. They are dropped from one side only where the end of left and the start of right agree
+// on more than the cut would delete; otherwise nothing is deleted and up to 2 s of words stay repeated.
 SeamResult compute_seam(const std::string& left, const std::string& right, bool overlapped);
 
 } // namespace qasr
