@@ -257,6 +257,9 @@ docker run --rm --device nvidia.com/gpu=all \
   --align-llm /models/Qwen3-ForcedAligner-0.6B-Q8_0.gguf --align-mmproj /models/mmproj-Qwen3-ForcedAligner-0.6B-bf16.gguf \
   --audio /path/to/audio.m4a
 
+# Chunk seam joining (also builds without CUDA: g++ -std=c++20 -Isrc tests/test_seam.cpp src/audio.cpp)
+./build/test_seam
+
 # End-to-end HTTP contract, idle-unload, and reload verification
 python3 tests/test_http_api.py --url http://127.0.0.1:8091 --key test-key \
   --out-dir /tmp/qasr-out --idle-wait-s 26 --items "sample=/path/to/audio.m4a::context"

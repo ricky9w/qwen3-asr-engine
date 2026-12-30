@@ -47,6 +47,9 @@ target_link_libraries(test_asr_parity PRIVATE qasr_core)
 add_executable(test_aligner_parity tests/test_aligner_parity.cu)
 target_link_libraries(test_aligner_parity PRIVATE qasr_core)
 
+add_executable(test_seam tests/test_seam.cpp)
+target_link_libraries(test_seam PRIVATE qasr_core)
+
 add_executable(qasr-engine
     src/server.cpp
     src/main.cpp
