@@ -38,6 +38,9 @@ target_compile_options(qasr_core PRIVATE
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE qasr_core)
 
+add_executable(test_assemble tests/test_assemble.cpp)
+target_link_libraries(test_assemble PRIVATE qasr_core)
+
 add_executable(test_mel_and_aut tests/test_mel_and_aut.cu)
 target_link_libraries(test_mel_and_aut PRIVATE qasr_core)
 

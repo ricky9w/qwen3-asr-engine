@@ -250,6 +250,7 @@ docker run --rm --device nvidia.com/gpu=all \
   "
 
 # Unit / parity checks
+./build/test_assemble
 ./build/test_tokenizer /models/Qwen3-ASR-1.7B-Q8_0.gguf
 ./build/test_mel_and_aut /models/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf /path/to/audio.m4a
 ./build/test_asr_parity --llm /models/Qwen3-ASR-1.7B-Q8_0.gguf --mmproj /models/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf --audio /path/to/audio.m4a
